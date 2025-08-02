@@ -1,0 +1,1243 @@
+#include <stdio.h>
+#include<stdint.h>
+#include<limits.h>
+#include <stdlib.h>
+#include<stdbool.h>
+#include <string.h>
+#include <unistd.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <errno.h>
+#include<sys/time.h>
+#include<time.h>
+#include<getopt.h>
+#include<arpa/inet.h> // for inet_pton
+#include<netdb.h> // for getaddrinfo()
+#define MAX_CLIENTS 100
+#define REDIS_PORT 6379
+#define BUFFER_SIZE 1024
+// Command types
+enum cmd_type { CMD_PING, CMD_ECHO,CMD_SET,CMD_GET,CMD_CONFIG,CMD_KEYS,CMD_INFO,CMD_REPLCONF,CMD_PSYNC,CMD_WAIT, CMD_UNKNOWN };
+static char *config_dir=NULL;
+static char *config_dbfilename=NULL;
+static bool is_replica=false;
+int *replica_set=NULL;
+int replica_count=0;
+static const char *MASTER_REPLID="8371b4fb1155b71f4a04d3e1bc3e18c4a990aeeb";
+static uint64_t master_repl_offset=0;
+char master_host[128];
+int master_port=6379;
+int master_fd=-1;
+uint64_t repl_offset=0;
+uint64_t replica_ack_offset[MAX_CLIENTS];
+
+// empty rdb file
+
+static const unsigned char empty_rdb[] = {
+	  0x52, 0x45, 0x44, 0x49, 0x53, 0x30, 0x30, 0x31, 0x31, 0xfa, 0x09, 0x72,
+	  0x65, 0x64, 0x69, 0x73, 0x2d, 0x76, 0x65, 0x72, 0x05, 0x37, 0x2e, 0x32,
+	  0x2e, 0x30, 0xfa, 0x0a, 0x72, 0x65, 0x64, 0x69, 0x73, 0x2d, 0x62, 0x69,
+	  0x74, 0x73, 0xc0, 0x40, 0xfa, 0x05, 0x63, 0x74, 0x69, 0x6d, 0x65, 0xc2,
+          0x6d, 0x08, 0xbc, 0x65, 0xfa, 0x08, 0x75, 0x73, 0x65, 0x64, 0x2d, 0x6d,
+	  0x65, 0x6d, 0xc2, 0xb0, 0xc4, 0x10, 0x00, 0xfa, 0x08, 0x61, 0x6f, 0x66,
+	  0x2d, 0x62, 0x61, 0x73, 0x65, 0xc0, 0x00, 0xff, 0xf0, 0x6e, 0x3b, 0xfe,
+	  0xc0, 0xff, 0x5a, 0xa2, 0x52, 0x45, 0x44, 0x49, 0x53, 0x30, 0x30, 0x31,
+	  0x31, 0xfa, 0x09, 0x72, 0x65, 0x64, 0x69, 0x73, 0x2d, 0x76, 0x65, 0x72,
+	  0x05, 0x37, 0x2e, 0x32, 0x2e, 0x30, 0xfa, 0x0a, 0x72, 0x65, 0x64, 0x69,
+	  0x73, 0x2d, 0x62, 0x69, 0x74, 0x73, 0xc0, 0x40, 0xfa, 0x05, 0x63, 0x74,
+	  0x69, 0x6d, 0x65, 0xc2, 0x6d, 0x08, 0xbc, 0x65, 0xfa, 0x08, 0x75, 0x73,
+	  0x65, 0x64, 0x2d, 0x6d, 0x65, 0x6d, 0xc2, 0xb0, 0xc4, 0x10, 0x00, 0xfa,
+	  0x08, 0x61, 0x6f, 0x66, 0x2d, 0x62, 0x61, 0x73, 0x65, 0xc0, 0x00, 0xff,
+	  0xf0, 0x6e, 0x3b, 0xfe, 0xc0, 0xff, 0x5a, 0xa2
+};
+static const size_t empty_rdb_len=sizeof(empty_rdb);
+//identify the option flags
+static struct option long_options[]={
+//{name,      has_arg,     flag,, val}
+  {"dir",   required_argument,  NULL,  'd'},
+  {"dbfilename", required_argument, NULL, 'f'},
+  {"port",required_argument,NULL,'p'},
+  {"replicaof", required_argument,NULL,'r'},
+  {0,0,0,0} // marks the end
+};
+// Parsed command
+typedef struct {
+    enum cmd_type type;
+    char *arg; // for ECHO
+    char *key; // for SET/GET
+    char *value; // only for SET
+    uint64_t px_ms;
+    char *subcmd; // for CONFIG
+    char *subcmd_arg;
+    uint64_t deadline;
+    int target;
+} redis_command;
+#define MAX_ENTRIES 1024
+typedef struct {
+	char *key; 
+	char *value;
+	uint64_t expire_at_ms;
+} entry;
+#define MAX_WAIT 100
+typedef struct{
+	int client_fd; // who asked
+        int target; // the N in WAIT N timeout
+	uint64_t snap_offset; // repl_offset at the moment WAIT was called
+	uint64_t deadline_ms; // clock + timeout
+} wait_request;
+static wait_request waits[MAX_WAIT];
+static int n_waits=0;
+entry store[MAX_ENTRIES];
+int n_entries = 0;
+uint64_t ack_offset[MAX_CLIENTS];
+uint64_t current_time_ms(){
+	struct timespec ts;
+       	if(clock_gettime(CLOCK_REALTIME, &ts)!=0){
+		perror("clock_gettime");
+		return 0;
+	}
+	return (uint64_t)ts.tv_sec * 1000ULL +(uint64_t)ts.tv_nsec/1000000ULL;
+}
+int count_acked(uint64_t snap, int n);
+
+int connect_to_master(const char *master_host, int master_port) {
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) { perror("socket"); return -1; }
+
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port   = htons(master_port);
+
+    // 1) Try numeric IPv4 first
+    if (inet_pton(AF_INET, master_host, &addr.sin_addr) == 1) {
+        // parsed successfully as dottedΓÇæquad
+    } else {
+        // 2) Fallback to DNS lookup
+        struct addrinfo hints = {0}, *res;
+        hints.ai_family   = AF_INET;
+        hints.ai_socktype = SOCK_STREAM;
+        if (getaddrinfo(master_host, NULL, &hints, &res) != 0) {
+            fprintf(stderr, "DNS lookup failed for %s\n", master_host);
+            close(fd);
+            return -1;
+        }
+        // Copy the first resultΓÇÖs sockaddr into our IPv4 struct:
+        memcpy(&addr, res->ai_addr, res->ai_addrlen);
+        addr.sin_port = htons(master_port);
+        freeaddrinfo(res);
+    }
+
+    // 3) Now connect
+    if (connect(fd, (struct sockaddr*)&addr, sizeof(addr)) < 0) {
+        perror("connect");
+        close(fd);
+        return -1;
+    }
+    return fd;  // success
+}
+
+
+// Read a size-encoded length from RDB (returns 0 on special or error)
+uint32_t rdbReadLength(FILE *f){
+	int c=fgetc(f);
+	if(c==EOF) return UINT32_MAX;  // signal error
+	uint8_t b0=(uint8_t)c;
+	uint8_t type =b0 >>6;
+	if(type==0){
+		return b0 & 0x3F;
+	} else if(type==1){
+		int c1=fgetc(f);
+		if(c1==EOF) return UINT32_MAX;
+		return ((b0 & 0x3F)<<8) | (unsigned char) c1;
+	}
+	else if(type==2){
+		uint32_t len =0;
+		for(int i=0; i<4; i++){
+			int ci=fgetc(f);
+			if(ci==EOF) return UINT32_MAX;
+			len =(len<<8) | (uint8_t)ci;
+		}
+		return len;
+	}
+	else {
+		// special encodings (integers or LZF) -skip
+		uint8_t enc=b0 & 0x3F;
+		if(enc==0 || enc==1 || enc==2){
+			int bytes=(enc==0 ? 1: enc==1 ?2:4);
+			if(fseek(f,bytes,SEEK_CUR)!=0) return UINT32_MAX;
+		}
+		return UINT32_MAX;
+	}
+}
+//Read a string-encoded value from RDB; allocates and returns a null-terminated buffer
+char *rdbReadString(FILE *f){
+	uint32_t len=rdbReadLength(f);
+	if(len==UINT32_MAX){
+		//fgetc(f); // '\r'
+		//fgetc(f); // '\n'
+		//return strdup("");
+		////let the caller decide
+		return NULL;
+	}
+	char *buf = malloc(len+1);
+	if(!buf) return NULL;
+	if(fread(buf,1,len,f)!=len){
+		free(buf);
+		return NULL;
+	}
+	buf[len]='\0';
+	return buf;
+}
+
+//Load keys from rdb file at "dir/dbfilename" , populating store[]
+void loadRdb(const char *dir, const char *filename){
+	char path[PATH_MAX];
+	snprintf(path,sizeof(path),"%s/%s",dir,filename);
+	FILE *f=fopen(path,"rb");
+	if(!f){
+		perror(path);
+		return;
+	}
+	
+	
+	// skip 9-byte header "REDIS" + version 
+	if(fseek(f,9,SEEK_SET)!=0){
+		fclose(f);
+		return;
+	}
+	
+	// skip metadata section
+	int c;
+	while((c=fgetc(f))==0xFA){
+		//fprintf(stderr,"0x%02X\n",c);
+		//skip the 2 string-encoded fields that follow
+		// each metadata has 2 string-encoded fields
+		char *aux=rdbReadString(f); // aux key
+		char *aux_value=rdbReadString(f); // aux value
+                //fprintf(stderr,"  auxkey = \"%s \"\n",aux);
+		//fprintf(stderr,"  auxval = \"%s\"\n",aux_value);
+		free(aux);
+		free(aux_value);
+		
+	}
+	if(c!=0xFE){
+
+		fprintf(stderr,"got 0x%02X\n",c);
+		fclose(f);
+		return;
+	}
+	
+	// push back the non-FA byte (should be 0xFE)
+	//ungetc(c,f);
+	// now c is start of DB section
+	//fseek(f,-1,SEEK_CUR);
+	//fgetc(f);
+	//int marker=fgetc(f);
+	//fprintf(stderr,"DB marker: 0x%02X\n",marker);
+	rdbReadLength(f);// db index
+	if((c=fgetc(f))==0xFB){
+        // skip 2 hash-table size values
+	rdbReadLength(f); //hash table size
+	rdbReadLength(f); // expires-table size
+	}
+	char *key=NULL;
+	char *value=NULL;
+	uint64_t expire_at=0;
+	//int counter=0;
+	while((c=fgetc(f))!=EOF && c !=0xFF){
+		expire_at=0;// reset the value
+		// expiry markers
+		if(c==0xFD){
+			uint32_t secs;
+			if(fread(&secs, 4,1,f)!=1){
+				perror("fread");
+				return;
+			}
+			expire_at=(uint64_t)secs*1000;
+			c=fgetc(f);//read type flag
+		}
+		else if(c==0xFC){
+			uint64_t msecs;
+			if(fread(&msecs,8,1,f)!=1){
+				perror("fread");
+				return;
+			} 
+			expire_at=(uint64_t)msecs;
+			c=fgetc(f);// read type flag
+		}
+		if(c==0x00){ //handle type string
+		//if(counter==0)fgetc(f);// do this for some reason
+		//counter++;
+		key=rdbReadString(f);
+		//fprintf(stderr,"key :%s\n",key);
+		if(!key || key[0]=='\0'){
+			free(key);
+			free(rdbReadString(f)); // discard value
+			continue;
+		}
+		value=rdbReadString(f);
+		//fprintf(stderr,"value :%s\n",value);
+		if(key && n_entries < MAX_ENTRIES){
+			store[n_entries].key=key;
+			store[n_entries].value=value;
+			store[n_entries].expire_at_ms=expire_at;
+			n_entries=n_entries+1;
+			
+		}
+		else{
+			free(key);
+			free(value);
+		}
+	}
+	}
+	//fprintf(stderr,"n_entries after load: %d\n", n_entries);
+	fclose(f);
+} 
+void handleKeysAll(int fd){
+	dprintf(fd,"*%d\r\n",n_entries);
+	size_t L;
+	for(int i=0; i<n_entries; i++){
+		L=strlen(store[i].key);
+		dprintf(fd,"$%zu\r\n%s\r\n",L,store[i].key);
+		//if(store[i].value) dprintf(fd,"$%zu\r\n%s\r\n",strlen(store[i].value),store[i].value);
+	}
+	return;
+}
+void try_fulfill_waits(void) {
+    uint64_t now=0;
+    for (int w = 0; w < n_waits; ) {
+	now=current_time_ms();
+        int got = count_acked(waits[w].snap_offset, replica_count);
+        if (got >= waits[w].target || now >= waits[w].deadline_ms) {
+            dprintf(waits[w].client_fd, ":%d\r\n", got);
+            waits[w] = waits[--n_waits];
+        } else {
+		fprintf(stderr,"logs: %d %d %ld %ld\n",got,waits[w].target,now,waits[w].deadline_ms);
+            ++w;
+        }
+    }
+}
+
+/*
+void int_to_binary(long long chunk_value ,char *binary_str, int max_bits){
+	if(binary_str==NULL){
+		return;
+	}
+	int i=0;
+	for(int bit_pos=max_bits-1; bit_pos>=0; bit_pos--){
+		if((chunk_value>>bit_pos)&1){
+			binary_str[i++]='1';
+		}
+		else{
+			binary_str[i++]='0';
+		}
+	}
+	binary_str[i]='\0';
+	return;
+	
+}*/
+int belongs_to_replica_set(int *replica_set,int fd){
+	for(int i=0; i<replica_count; i++){
+		if(replica_set[i]==fd){
+			return 1;
+		}
+	}
+	return 0;
+}
+int count_acked(uint64_t snap,int n){
+	//fprintf(stderr,"ACking\n");
+	int cnt=0;
+	for(int j=0; j<n; j++){
+		if(ack_offset[j]>=snap) cnt++;
+	}
+	return cnt;
+}
+void remove_from_replica_set(int fd){
+	int index_to_remove=0;
+	for(int i=0; i<replica_count; i++){
+		if(replica_set[i]==fd){
+			index_to_remove=i;
+			replica_count-=1;
+		}
+	}
+	if(index_to_remove < replica_count){
+		memmove(&replica_set[index_to_remove],&replica_set[index_to_remove+1],(replica_count-index_to_remove)*sizeof(int));
+	}
+	
+
+}
+void remove_entry(int index){
+	for(int i=index; i<n_entries-1;i++){
+		store[i]=store[i+1];
+	}
+	n_entries--;
+}
+// Parse one RESP frame; return 1 if parsed, 0 if incomplete, -1 on error
+int parse_resp_frame(const char *buf, int buf_len, redis_command *cmd, int *consumed) {
+    memset(cmd,0,sizeof(cmd));
+    int pos = 0;
+    cmd->px_ms=0;
+    if (pos >= buf_len || buf[pos] != '*') return 0;
+    pos++;
+    char *end;
+    long num = strtol(buf + pos, &end, 10);
+    if (end == buf + pos) return -1;
+    pos = (end - buf);
+    if (pos + 2 > buf_len) return 0;
+    if (buf[pos] != '\r' || buf[pos+1] != '\n') return 0;
+    pos += 2;
+
+    if (num < 1) return -1;
+    // Parse command name
+    if (pos >= buf_len || buf[pos] != '$') return -1;
+    pos++;
+    long len1 = strtol(buf + pos, &end, 10);
+    pos = (end - buf);
+    if (pos + 2 > buf_len) return 0;
+    pos += 2;
+    if (pos + len1 + 2 > buf_len) return 0;
+    char *name = strndup(buf + pos, len1);
+    pos += len1 + 2;
+    if (strncasecmp(name, "PING", 4) == 0) cmd->type = CMD_PING;
+    else if (strncasecmp(name, "ECHO", 4) == 0) cmd->type = CMD_ECHO;
+    else if(strncasecmp(name,"SET",3)==0) cmd->type=CMD_SET;
+    else if(strncasecmp(name,"GET",3)==0)cmd->type=CMD_GET;
+    else if(strncasecmp(name,"CONFIG",6)==0)cmd->type=CMD_CONFIG;
+    else if(strncasecmp(name,"KEYS",4)==0)cmd->type=CMD_KEYS;
+    else if(strncasecmp(name,"INFO",4)==0)cmd->type=CMD_INFO;
+    else if(strncasecmp(name,"REPLCONF",8)==0)cmd->type=CMD_REPLCONF;
+    else if(strncasecmp(name,"PSYNC",5)==0)cmd->type=CMD_PSYNC;
+    else if(strncasecmp(name,"WAIT",4)==0)cmd->type=CMD_WAIT;
+    else cmd->type = CMD_UNKNOWN;
+    free(name);
+    cmd->arg = NULL;
+
+    if (cmd->type == CMD_ECHO) {
+        if (num < 2) return -1;
+        if (pos >= buf_len || buf[pos] != '$') return -1;
+        pos++;
+        long len2 = strtol(buf + pos, &end, 10);
+        pos = (end - buf);
+        if (pos + 2 > buf_len) return 0;
+        pos += 2;
+        if (pos + len2 + 2 > buf_len) return 0;
+        cmd->arg = strndup(buf + pos, len2);
+        pos += len2 + 2;
+    }
+    else if(cmd->type==CMD_KEYS){
+	    if(num<2) return -1;
+	    if(pos>=buf_len || buf[pos]!='$') return -1;
+	    pos++;
+	    long c_length=strtol(buf+pos,&end,10);
+	    pos=(end-buf);
+	    if(pos+2>buf_len) return 0;
+	    pos+=2;
+	    if(pos+c_length+2>buf_len) return 0;
+	    cmd->arg= strndup(buf+pos,c_length);
+	    pos+=c_length+2;
+    }
+    else if(cmd->type==CMD_SET){
+	    if(num<3) return -1;
+	    if(pos >=buf_len || buf[pos]!='$') return -1;
+	    pos++;
+	    long len3= strtol(buf+pos,&end,10);
+	    pos=(end-buf);
+	    if(pos+2 > buf_len) return 0;
+	    pos+=2;
+	    if(pos+len3+2 > buf_len) return 0;
+	    cmd->key=strndup(buf+pos, len3);
+	    pos+=len3+2;
+	    if(pos>=buf_len || buf[pos]!='$') return -1;
+	    pos++;
+	    len3=strtol(buf+pos,&end,10);
+	    pos=(end-buf);
+	    if(pos+2> buf_len) return 0;
+	    pos+=2;
+	    if(pos+len3+2> buf_len) return 0;
+	    cmd->value=strndup(buf+pos,len3);
+	    pos+=len3+2;
+	    if(num==5){
+		    if(pos+1>=buf_len || buf[pos]!='$') return -1;
+		    pos++;
+		    long len4=strtol(buf+pos,&end,10);
+		    pos=end-buf;
+		    if(pos+2>buf_len) return 0;
+		    pos+=2; // skip CRLF
+		    //Now read the literal "PX" bulk string 
+		    if(len4!=2 || strncasecmp(buf+pos,"PX",2)!=0)return -1;
+		    pos+=2+2; // skip "PX"+ "\r\n"
+	            // finally parse the expiry value
+		    if(pos+1 >=buf_len || buf[pos]!='$') return -1;
+		    pos++;
+		    long len5 = strtol(buf+pos, &end,10);
+		    pos=end-buf;
+		    if(pos+2>buf_len) return 0;
+		    pos+=2; // skip CRLF
+		    if(pos+len5 +2>buf_len) return 0;
+		    cmd->px_ms=strtol(buf+pos,NULL,10);
+		    pos+=len5+2; // skip the digits + CRLF
+
+	    }
+	  
+    }
+    else if(cmd->type==CMD_REPLCONF){
+	    // we know num>=1
+	    bool last_was_ack=false;
+	    for(int i=1; i<num; i++){
+		    if(pos+1>=buf_len || buf[pos]!= '$') return -1;
+		    pos++;
+		    long bulklen=strtol(buf+pos, &end,10);
+		    pos=end-buf;
+		    pos+=2;// skip CRLF
+		    if((bulklen==6) && (strncasecmp(buf+pos,"GETACK",6)==0)){
+			    cmd->subcmd=strndup(buf+pos,6);
+		    }
+		    if((bulklen==1) && (strncasecmp(buf+pos,"*",1)==0)){
+			    cmd->subcmd_arg=strndup(buf+pos,1);
+		    }
+		    if((bulklen==3) && (strncasecmp(buf+pos,"ACK",3)==0)){
+			    char temp_str[20];
+			    cmd->subcmd=strndup(buf+pos,3);
+			    last_was_ack=true;
+		    }
+		    else if(last_was_ack){
+			    cmd->subcmd_arg=strndup(buf+pos,bulklen);
+			    //fprintf(stderr,"offset:%s\n",cmd->subcmd_arg);
+			    last_was_ack=false;
+		    }
+		    if(pos+bulklen+2>buf_len) return 0;
+		    pos+=bulklen+2; //skip data + "\r\n"
+	    }
+    }
+    else if(cmd->type==CMD_PSYNC){
+	    for(int i=1; i<num; i++){
+		    if(pos+1>=buf_len || buf[pos]!='$') return -1;
+		    pos++;
+		    long bulklen=strtol(buf+pos, &end,10);
+		    pos=end-buf;
+		    if(pos+2+bulklen+2> buf_len) return 0;
+		    pos+=2;
+		    pos+=bulklen+2;
+	    }
+    }
+    else if(cmd->type==CMD_GET){
+	    if(num<2) return -1;
+	    if(pos >=buf_len || buf[pos]!='$') return -1;
+	    pos++;
+	    long len4= strtol(buf+pos,&end,10);
+	    pos=(end-buf);
+	    if(pos+2 > buf_len) return 0;
+	    pos+=2;
+	    if(pos+len4+2 > buf_len) return 0;
+	    cmd->key=strndup(buf+pos,len4);
+	    pos+=len4+2;
+	    
+    }
+    else if(cmd->type==CMD_WAIT){
+	    if(num<3) return -1;
+	    if(pos +1>=buf_len || buf[pos]!='$') return -1;
+	    pos++;
+	    long length=strtol(buf+pos ,&end,10);
+	    pos=(end-buf);
+	    if(pos+2>buf_len) return 0;
+	    pos+=2;
+	    if(pos+length+2 > buf_len) return 0;
+	    cmd->target=atoi(buf+pos);
+	    pos+=length+2;
+	    if(pos+1>=buf_len || buf[pos]!='$') return -1;
+	    pos++;
+	    length=strtol(buf+pos,&end,10);
+	    pos=(end-buf);
+	    if(pos+2>buf_len) return 0;
+	    pos+=2;
+	    if(pos+length+2> buf_len) return 0;
+	    cmd->deadline=atoi(buf+pos);
+	    pos+=length+2;
+
+
+    }
+    else if(cmd->type==CMD_INFO){
+	    if(num<2) return -1;
+	    if(pos>=buf_len || buf[pos]!='$')return -1;
+	    pos++;
+	    long length=strtol(buf+pos,&end,10);
+	    pos=(end-buf);
+	    if(pos+2> buf_len) return 0;
+	    pos+=2;
+	    if(pos+length+2>buf_len)return 0;
+	    cmd->arg=strndup(buf+pos,length);
+	    pos+=length+2;
+    }
+    else if(cmd->type==CMD_CONFIG){
+	    long len_subcmd,len_subarg;
+	    if(num<3) return -1;
+	    if(pos>=buf_len ||buf[pos]!='$') return -1;
+	    pos++;
+	    len_subcmd=strtol(buf+pos,&end,10);
+	    pos=(end-buf);
+	    if(pos+2>buf_len) return 0;
+	    pos+=2;
+	    if(pos+len_subcmd+2>buf_len) return 0;
+	    cmd->subcmd=strndup(buf+pos,len_subcmd);
+	    pos+=len_subcmd+2;
+	    if(pos>=buf_len || buf[pos]!='$') return -1;
+	    pos++;
+	    len_subarg = strtol(buf+pos,&end,10);
+	    pos=(end-buf);
+	    if(pos+2>buf_len) return 0;
+	    pos+=2;
+	    if(pos+len_subarg+2>buf_len) return 0;
+	    cmd->subcmd_arg=strndup(buf+pos,len_subarg);
+	    pos+=len_subarg+2;    
+    }
+
+    *consumed = pos;
+    return 1;
+}
+
+// Execute the command
+void execute_command(redis_command *cmd, int fd) {
+    if (cmd->type == CMD_PING) {
+        if(fd>=0) write(fd, "+PONG\r\n", 7);
+    } else if (cmd->type == CMD_ECHO && cmd->arg) {
+        int len = strlen(cmd->arg);
+        char header[64];
+        int h = snprintf(header, sizeof(header), "$%d\r\n", len);
+        write(fd, header, h);
+        write(fd, cmd->arg, len);
+        write(fd, "\r\n", 2);
+    }
+    else if(cmd->type==CMD_SET && cmd->key && cmd->value){
+	    int64_t now=current_time_ms();
+	    int64_t at= cmd->px_ms >0 ? now+cmd->px_ms :0;
+	    int flag_set=0;
+	    for(int i=0; i<n_entries; i++){
+		    if(strcmp(store[i].key,cmd->key)==0){
+			    store[i].expire_at_ms=at;
+			    free(store[i].value);
+			    store[i].value=strdup(cmd->value);
+			    flag_set=1;
+			    break;
+		    }
+	    }
+	    if(!flag_set && n_entries<MAX_ENTRIES){
+		    store[n_entries].key=strdup(cmd->key);
+		    store[n_entries].expire_at_ms=at;
+		    store[n_entries++].value=strdup(cmd->value);
+	    }
+	    if(fd>=0) write(fd,"+OK\r\n",5);
+	    if(!is_replica){
+		    for(int i=0; i<replica_count; i++){
+			    int rfd=replica_set[i];
+			    dprintf(rfd,"*3\r\n$3\r\nSET\r\n$%zu\r\n%s\r\n$%ld\r\n%s\r\n",strlen(cmd->key),cmd->key,strlen(cmd->value),cmd->value);
+		    }
+	    }
+	    free(cmd->key);
+	    free(cmd->value);
+    }
+    else if(cmd->type==CMD_GET && cmd->key){
+	    char *val=NULL;
+	    for(int i=0; i<n_entries; i++){
+		    if(strcmp(store[i].key,cmd->key)==0){
+			    if(store[i].expire_at_ms > 0 && current_time_ms()>=store[i].expire_at_ms){
+				    free(store[i].key);
+				    free(store[i].value);
+				    remove_entry(i);
+				    break;
+
+			    }else if(store[i].value){
+			    val=store[i].value;
+			    break;
+			    }
+		    }
+	    }
+
+	    if(val){
+		    int L=strlen(val);
+		    dprintf(fd,"$%d\r\n%s\r\n",L,val);
+	    }else {
+		    // null bulk string;
+		    write(fd,"$-1\r\n",5);
+	    }
+    }
+    else if(cmd->type==CMD_CONFIG && cmd->subcmd){
+	    if(strcmp(cmd->subcmd,"GET")==0){
+		    char *value=strcasecmp(cmd->subcmd_arg,"dir")==0? config_dir: strcasecmp(cmd->subcmd_arg,"dbfilename")==0 ? config_dbfilename:NULL;
+		    if(value){
+			    dprintf(fd,"*2\r\n"
+					    "$%zu\r\n%s\r\n"
+					     "$%zu\r\n%s\r\n",
+					     strlen(cmd->subcmd_arg),cmd->subcmd_arg,
+					     strlen(value),value);
+		    }
+		    else{
+			    write(fd,"*0\r\n",4);
+		    }
+		    free(cmd->subcmd);
+		    free(cmd->subcmd_arg);
+	    }
+    }
+    else if(cmd->type==CMD_KEYS && cmd->arg){
+	    if(strcmp(cmd->arg,"*")==0){
+		    handleKeysAll(fd);
+	    }
+	    /*
+	    char fullpath[PATH_MAX];
+	    snprintf(fullpath,sizeof(fullpath),"%s/%s",config_dir,config_dbfilename);
+	    FILE *f=fopen(fullpath,"rb");
+	    if(!f) return; */
+	    /*
+	    const char *redis_magic_string="REDIS";
+	    //Buffer to hold the header
+	    char header_buffer[5];
+	    size_t bytes_read=fread(header_buffer,1,5,f);
+	    if(bytes_read==5 && strncmp(header_buffer,redis_magic_string,5)==0){
+		    unsigned char opcode;
+		    int keys_present;
+		    while(fread(&opcode,1,1,f)==1){
+			    if(opcode==0xFB){
+				    if(fread(&opcode,1,1,f)==1){
+				    keys_present=(int) opcode; // read the number of keys present
+				    fread(&opcode,1,1,f); // skip the  expiry information
+				    }
+			    }
+			    for(int i=0; i<keys_present; i++){
+				    char *key;
+				    char *value;
+				    int64_t at=0;
+				    if((fread(&opcode,1,1,f)==1) && opcode==0xFC){
+					    int64_t now=current_time_ms();
+					    at=(int64_t)fread(&opcode,8,1,f);
+					    at=now+at;
+				    }
+				    int type= (int)fgetc(f); // read the type
+				    if(type==0){
+					    int size=(int) fgetc(f); // get the size of the key
+					    key=malloc(sizeof(char)*(size+1));// +1 to store null terminator
+					    for(int k=0; k<size; k++){
+						    key[k]=fgetc(f);
+					    }
+					    size=(int) fgetc(f);
+					    value=malloc(sizeof(char)*(size+1));
+					    for(int v=0; v<size; v++){
+						    value[v]=fgetc(f);
+					    }
+					    
+				    }
+				    int flag_set=0;
+				    for(int m=0; m<n_entries; m++){
+					    if(strcmp(store[i].key,key)==0){
+						    store[i].expire_at_ms=at >0? at:0;
+						    free(store[i].value);
+						    store[i].value=strdup(value);
+						    flag_set=1;
+						    free(key);
+						    free(value);
+						    break;
+					    }
+				    }
+				    if(!flag_set && n_entries<MAX_ENTRIES){
+					    store[n_entries].key=strdup(key);
+					    store[n_entries].expire_at_ms=at >0? at:0;
+					    store[n_entries++].value=strdup(value);
+					    free(key);
+					    free(value);
+	                   fc			    }
+
+			    }
+		    }
+	    }
+	    if(strcmp(cmd->arg,"*")==0){
+		    dprintf(fd,"*%d\r\n",n_entries);
+		    for(int i=0; i<n_entries; i++){
+			    dprintf(fd,"$%zu\r\n%s\r\n",strlen(store[i].key),store[i].key);
+		    }
+	    }
+	    fclose(f);
+
+    }*/
+}
+    else if(cmd->type==CMD_INFO){
+    if(!cmd->arg || strcasecmp(cmd->arg,"replication")==0){
+	    char *role_line=is_replica ? "role:slave":"role:master";
+	    //  build the entire payload in one buffer
+	    // 1) build each line
+	    char id_line[64];
+	    int id_len=snprintf(id_line,sizeof(id_line),"master_replid:%s",MASTER_REPLID);
+	    char offset_line[64];
+	    int offset_len= snprintf(offset_line, sizeof(offset_line),"master_repl_offset:%ld",master_repl_offset);
+	    // 2? total up
+	    int total = strlen(role_line)+2 + id_len+2 + offset_len+2;
+	    dprintf(fd,"$%d\r\n",total); // write the header
+	    dprintf(fd,"%s\r\n\n%s\r\n\n%s\r\n\n",role_line,id_line,offset_line);
+	    
+	    //dprintf(fd,"$%d\r\n%s\r\n",strlen(payload),payload);
+	    //dprintf(fd,"master_replid:$%d\r\n%s\r\n",strlen(MASTER_REPLID),MASTER_REPLID);
+	    //dprintf(fd,"master_repl_offset:%llu\r\n",(unsigned long long)master_repl_offset);
+    }
+    }
+   else if(cmd->type==CMD_REPLCONF){
+	   if(cmd->subcmd && (strncmp(cmd->subcmd,"GETACK",6)==0) && (strncmp(cmd->subcmd_arg,"*",1)==0)){
+		   //printf("Shit i am here\n");
+		   uint64_t offset =  repl_offset;
+		   char numbuf[32];
+		   int numlen=snprintf(numbuf, sizeof(numbuf),"%llu",(unsigned long long)offset);
+		   dprintf(master_fd,"*3\r\n$8\r\nREPLCONF\r\n$3\r\nACK\r\n$%d\r\n%s\r\n",numlen,numbuf);
+		   
+	   }
+	   else if(cmd->subcmd && (strncmp(cmd->subcmd,"ACK",3)==0)){
+		   uint64_t offset=strtoull(cmd->subcmd_arg,NULL,10);
+		   //fprintf(stderr,"offset in replconf:%ld\n",offset);
+		   for(int i=0; i<replica_count; i++){
+			   if(replica_set[i]==fd){
+				   ack_offset[i]=offset;
+				   break;
+			   }
+		   }
+		   //try_fulfill_waits();
+	   }
+	   else{
+		   if(fd>=0) write(fd,"+OK\r\n",5);
+	   }
+	   free(cmd->subcmd);
+	   free(cmd->subcmd_arg);
+	  //if(fd>=0) write(fd,"+OK\r\n",5);
+   }
+   else if(cmd->type==CMD_PSYNC){
+	   char psync_reply[128];
+	   char *end=NULL;
+	   int n=snprintf(psync_reply,sizeof(psync_reply),"+FULLRESYNC 8371b4fb1155b71f4a04d3e1bc3e18c4a990aeeb 0\r\n");
+	   write(fd,psync_reply,strlen(psync_reply));
+	   /*
+	   const char *empty_rdb="524544495330303131fa0972656469732d76657205372e322e30fa0a72656469732d62697473c040fa056374696d65c26d08bc65f";
+
+	 
+	   int total_len=strlen(empty_rdb);
+	   int chars_to_copy=0;
+	   for(int i=0; i<total_len; i+=16){
+		   char binary_buffer[65]; // 64+1 null terminator
+		   char chunk[17]; // 16+1 null terminator
+		   chars_to_copy=16;
+		   if(i+chars_to_copy>total_len) chars_to_copy=total_len -i;
+		   strncpy(chunk,empty_rdb+1,chars_to_copy);
+	   long long chunk_value= strtoll(empty_rdb,&end,16);
+	   if(end==NULL){
+		   perror("strtol");
+		   exit(1);
+	   }
+	   int_to_binary(chunk_value,binary_buffer,64);
+	   write(fd,binary_buffer,strlen(binary_buffer));
+	   }*/
+	   dprintf(fd,"$%zu\r\n",empty_rdb_len);
+	   write(fd,empty_rdb,empty_rdb_len);
+	   replica_set[replica_count++]=fd;
+	   
+
+   }
+   else if(cmd->type==CMD_WAIT){
+	   if(cmd->target==0){
+		   dprintf(fd,":%d\r\n",0);
+	   }
+	   else{
+	   waits[n_waits++]=(wait_request){.client_fd=fd,.snap_offset=repl_offset,.deadline_ms=current_time_ms()+cmd->deadline,.target=cmd->target};
+	   //fprintf(stderr,"snap offset:%ld\n",repl_offset);
+	   if(waits[n_waits-1].snap_offset>0){
+	   for(int j=0; j<replica_count; j++){
+		   int rfd=replica_set[j];
+		   dprintf(rfd,"*3\r\n$8\r\nREPLCONF\r\n$6\r\nGETACK\r\n$1\r\n*\r\n");
+	   }
+	   }
+	   }
+	   //try_fulfill_waits();
+	   /*
+	   uint64_t now=current_time_ms();
+	   for(int w=0; w<n_waits;){
+		   int acked=count_acked(waits[w].snap_offset,replica_count);
+		   if(acked>=waits[w].target || now >=waits[w].deadline_ms){
+			   dprintf(waits[w].client_fd,":%d\r\n",acked);
+			   waits[w]=waits[--n_waits];
+		   }else{
+			   w++;
+		   }
+	   }*/
+           /*
+	   gettimeofday(&now,NULL);
+	   deadline.tv_sc=now.tv_sec+timeout_ms/1000;
+	   deadline.tv_usec= now.tv_usec+(timeout_ms%1000)*1000;
+	   normalize(deadline);
+
+	   while(1){
+		   uint64_t current_instructions_to_catch_up_with=repl_offset;
+		   int caught=0;
+		   const char *getack="*3\r\n$8\r\nREPLCONF\r\n$6\r\nGETACK\r\n$1\r\n*\r\n";
+		   if(repl_offset>0){
+			   for(int i=0; i<replica_count; i++){
+				   dprintf(replica_fds[i],getack);
+			   }
+		   }
+		   if(caught>=N || caught == replica_count){
+				   dprintf(fd,":%d\r\n",caught); // propogate the result
+				   break;
+			   
+		   }
+		   // check timeout
+		   gettimeofday(&now,NULL);
+		   if(timecmp(now,deadline)>=0){
+			   dprintf(fd,":%d\r\n",caught);
+		   }
+		   struct timeval rem=timediff(deadline,now);
+		   fd_set rfds;
+		   FD_ZERO(&rfds);
+		   int maxfd=-1;
+		   for(int i=0; i<replica_count; i++){
+			   FD_SET(replica_fds[i],&rfds);
+			   maxfd=max(maxfd,replica_fds[i]);
+		   }
+		   int nread=select(maxfd+1,&rfds,NULL,NULL,&rem);
+		   while(nread--){
+			   int n;
+			   char buf[128];
+			   for(int i=0; i<replica_count;i++){
+				   
+				   if(FD_ISSET(replica_fds[i],&rfds)){
+					   int n=read(replica_fds[i],buf);
+					   buf[read]='\0';
+					   // read the offset
+					   // if offset <=current_instructions_to_catch_up_with
+					   // caught++ 
+				   }
+			   }
+		   }
+	   }*/
+   }
+    else {
+        write(fd, "-ERR unknown command\r\n", 23);
+    }
+    if (cmd->arg) free(cmd->arg);
+}
+
+int main(int argc, char *argv[]) {
+	replica_set=malloc(sizeof(int)*MAX_CLIENTS);
+	if(!replica_set){
+		perror("malloc");
+		exit(1);
+	}
+	
+	int opt;
+	int port=REDIS_PORT;
+    while((opt= getopt_long(argc, argv,"d:f:",long_options,NULL))!=-1){
+	    switch(opt){
+		    case('d'):
+			    //optarg points to the argument value
+			    config_dir=strdup(optarg);
+			    break;
+		    case('f'):
+			    config_dbfilename=strdup(optarg);
+			    break;
+		    case('p'):
+			    port=atoi(optarg);
+			    break;
+		    case('r'): // choose any , e.g. 'R'
+			    is_replica=true;
+			    sscanf(optarg, "%s %d",master_host, &master_port);
+			    break;
+		    case '?':
+			    fprintf(stderr,"Unkown option or missing argument.\n");
+			    return EXIT_FAILURE;
+		    default:
+			    fprintf(stderr,"Unhandled option character: %c(0x%x)\n",opt,opt);
+			    return EXIT_FAILURE;
+	    }
+    }
+    if(config_dir && config_dbfilename){
+	    loadRdb(config_dir, config_dbfilename);
+    }
+
+    setbuf(stdout, NULL);
+    setbuf(stderr, NULL);
+    printf("Logs from your program will appear here!\n");
+
+    if(is_replica){
+	    master_fd=connect_to_master(master_host,master_port);
+            if(master_fd<0) exit(1);
+	   /* if(master_fd ==-1){
+		    perror("socket");
+		    return EXIT_FAILURE;
+	    }
+	    struct sockaddr_in  master_addr;
+	    memset(&master_addr,0,sizeof(master_addr));
+	    master_addr.sin_family=AF_INET;
+	    master_addr.sin_port=htons(master_port);
+	    // if master_host is a literal IP string
+	    if(inet_pton(AF_INET,master_host, &master_addr.sin_addr)!=1){
+		    struct addrinfo hints={.ai_family=AF_INET, .ai_socktype=SOCK_STREAM};
+		    struct addrinfo *res;
+		    if(getaddrinfo(master_host,NULL,&hints,&res)!=0){
+			    fprintf(stderr,"Could not resolve %s\n", master_host);
+			    exit(1);
+		    }
+		    memcpy(&master_addr,res->ai_addr,res->ai_addrlen);
+		    master_addr.sin_port=htons(master_port);
+		    freeaddrinfo(res);
+	    }
+	    if(connect (master_fd,(struct sockaddr *)&master_addr,sizeof(master_addr))<0){
+		    perror("connection failed");
+		    close(master_fd);
+		    exit(1);
+	    }*/
+	    const char *ping_cmd="*1\r\n$4\r\nPING\r\n";
+	    write(master_fd,ping_cmd,strlen(ping_cmd));
+	    char buffer[BUFFER_SIZE];
+	    ssize_t bytes_read;
+	    if((bytes_read=read(master_fd,buffer, sizeof(buffer)-1))>0){
+		    buffer[bytes_read]='\0';
+		    if(strcmp("+PONG\r\n",buffer)!=0){
+			    return EXIT_FAILURE;
+		    }
+		    memset(buffer,0,sizeof(buffer)); //0 is equivalent to '\0' // empty the buffer
+	    }
+	    else{
+		    return EXIT_FAILURE;
+	    }
+	    char first_replconf[128];
+	    int n=snprintf(first_replconf,sizeof(first_replconf),"*3\r\n$8\r\nREPLCONF\r\n$14\r\nlistening-port\r\n$4\r\n%d\r\n", port);
+	    write(master_fd,first_replconf,strlen(first_replconf));
+	    if((bytes_read=read(master_fd,buffer,sizeof(buffer)-1))>0){
+		    buffer[bytes_read]='\0';
+		    if(strcmp("+OK\r\n",buffer)!=0){
+			    return EXIT_FAILURE;
+		    }
+		    memset(buffer,0,sizeof(buffer)); // empty the buffer again
+	    }
+	    else{
+		    return EXIT_FAILURE;
+	    }
+	    const char *second_replconf="*3\r\n$8\r\nREPLCONF\r\n$4\r\ncapa\r\n$6\r\npsync2\r\n";
+	    write(master_fd,second_replconf,strlen(second_replconf));
+	    if((bytes_read=read(master_fd,buffer,sizeof(buffer)-1))>0){
+		    buffer[bytes_read]='\0';
+		    if(strcmp("+OK\r\n",buffer)!=0){
+			    return EXIT_FAILURE;
+		    }
+		    memset(buffer,0,sizeof(buffer));
+	    }
+	    else {
+		    return EXIT_FAILURE;
+	    }
+	    
+	    const char *psync="*3\r\n$5\r\nPSYNC\r\n$1\r\n?\r\n$2\r\n-1\r\n";
+	    write(master_fd,psync,strlen(psync));
+	    /*
+	    if((bytes_read=read(master_fd,buffer,sizeof(buffer)-1))>0){
+		    buffer[bytes_read]='\0';
+		    if(strncmp("+FULLRESYNC ",buffer,12)!=0){
+			    exit(1);
+		    }
+		    memset(buffer,0,sizeof(buffer));
+
+		    
+	    }*/
+	    
+	    char line[128];
+	    int pos=0;
+	    while(pos+1<sizeof(line)){
+		    int n=read(master_fd,line+pos,1);
+		    if(n<=0) exit(1);
+		    pos++;
+		    if(pos>=2 && line[pos-2]=='\r' && line[pos-1]=='\n') break;
+	    }
+	    line[pos]='\0';
+	    //dprintf(master_fd,"*3\r\n$8\r\nREPLCONF\r\n$3\r\nACK\r\n$1\r\n0\r\n");
+	    if(strncmp(line,"+FULLRESYNC",11)==0){
+		    //fprintf(stderr,"shit happened here\n");
+		   // dprintf(master_fd,"*3\r\n$8\r\nREPLCONF\r\n$3\r\nACK\r\n$1\r\n0\r\n");
+	    pos=0;
+	    while(pos+1<sizeof(line)){
+		    int n=read(master_fd,line+pos,1);
+		    if(n<=0) exit(1);
+		    pos++;
+		    if(pos>=2 && line[pos-2]=='\r' && line[pos-1]=='\n') break;
+	    }
+	    line[pos]='\0';
+	    int rdb_len=atoi(line+1); //skip the leading '$'
+	    int to_go=rdb_len;
+	    char buf[4096];
+	    while(to_go >0){
+		    to_go=(to_go < sizeof(buf))? to_go : sizeof(buf);
+		    int chunk=read(master_fd,buf,to_go);
+		    if(chunk<=0) exit(1);
+		    to_go-=chunk;
+	    }
+	    }
+
+    }
+    int server_fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (server_fd < 0) { perror("socket"); return 1; }
+    int reuse = 1;
+    setsockopt(server_fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+
+    struct sockaddr_in addr = { .sin_family = AF_INET,
+                                 .sin_port = htons(port),
+                                 .sin_addr = { htonl(INADDR_ANY) } };
+    if (bind(server_fd, (struct sockaddr*)&addr, sizeof(addr)) < 0) { perror("bind"); return 1; }
+    if (listen(server_fd, MAX_CLIENTS) < 0) { perror("listen"); return 1; }
+    printf("Waiting for clients on port %d...\n", port);
+
+    int client_fds[MAX_CLIENTS];
+    for (int i = 0; i < MAX_CLIENTS; i++) client_fds[i] = -1;
+
+    fd_set readset;
+    int maxfd;
+    char buffer[4096];
+    int buf_len[MAX_CLIENTS] = {0};
+    int master_buf_len=0;
+    char master_buffer[4096];
+    while (1) {
+        FD_ZERO(&readset);
+        FD_SET(server_fd, &readset);
+        maxfd = server_fd;
+	uint64_t now= current_time_ms();
+	uint64_t nearest=UINT64_MAX;
+	if(is_replica){
+		FD_SET(master_fd,&readset);
+		maxfd=(master_fd>server_fd)?master_fd:server_fd;
+	}else{
+		for(int i=0; i<n_waits; i++)
+			if(waits[i].deadline_ms<nearest) nearest = waits[i].deadline_ms;
+	}
+	struct timeval tv ={0,0};
+	if(nearest!=UINT64_MAX && nearest > now){
+		uint64_t delta=nearest-now;
+		tv.tv_sec=delta/1000;
+		tv.tv_usec=(delta % 1000)*1000;
+	}
+        for (int i = 0; i < MAX_CLIENTS; i++) {
+            if (client_fds[i] >= 0) {
+                FD_SET(client_fds[i], &readset);
+                if (client_fds[i] > maxfd) maxfd = client_fds[i];
+            }
+        }
+
+        int nready = select(maxfd + 1, &readset, NULL, NULL, (nearest==UINT64_MAX ? NULL : &tv));
+	try_fulfill_waits();
+        if (nready < 0) { 
+		perror("select");
+		//break;
+	       	continue; 
+	}
+	if(is_replica){
+		if(FD_ISSET(master_fd,&readset)){
+			int r=read(master_fd,master_buffer+master_buf_len,sizeof(master_buffer)-master_buf_len);
+			if(r<0){close(master_fd);}
+			else{
+				master_buf_len+=r;
+				int consumed=0;
+				redis_command cmd;
+				while(1){
+					int rc=parse_resp_frame(master_buffer,master_buf_len,&cmd,&consumed);
+					if(rc==1){
+
+						//if(cmd.type==CMD_SET || (strncmp(cmd.subcmd,"GETACK",6)==0)) repl_offset+=consumed;
+						execute_command(&cmd,-1);
+						repl_offset+=consumed;
+						//repl_offset+=consumed; // consume only read commands
+						memmove(master_buffer,master_buffer+consumed,master_buf_len-consumed);
+						master_buf_len-=consumed;
+					}
+					else if(rc==0){break;}
+					else{
+						close(master_fd);
+						break;
+					}
+				}
+				nready--;
+			}
+		}
+	}//else{try_fulfill_waits();}
+
+        // Accept new connections
+        if (FD_ISSET(server_fd, &readset)) {
+            int newfd = accept(server_fd, NULL, NULL);
+            if (newfd >= 0) {
+                int stored = 0;
+                for (int i = 0; i < MAX_CLIENTS; i++) {
+                    if (client_fds[i] < 0) {
+                        client_fds[i] = newfd;
+                        buf_len[i] = 0;
+                        stored = 1;
+                        break;
+                    }
+                }
+                if (!stored) close(newfd);
+                else printf("Client connected\n");
+            }
+            if (--nready == 0) continue;
+        }
+
+        // Handle client data
+        for (int i = 0; i < MAX_CLIENTS && nready > 0; i++) {
+            int fd = client_fds[i];
+            if (fd < 0 || !FD_ISSET(fd, &readset)) continue;
+            int r = read(fd, buffer + buf_len[i], sizeof(buffer) - buf_len[i]);
+            if (r <= 0) {
+		if(!is_replica && belongs_to_replica_set(replica_set,fd)){remove_from_replica_set(fd);} // remove from the replica set
+                close(fd);
+                client_fds[i] = -1;
+                buf_len[i] = 0;
+            } else {
+                buf_len[i] += r;
+                int consumed;
+                redis_command cmd;
+                while (1) {
+                    int rc = parse_resp_frame(buffer, buf_len[i], &cmd, &consumed);
+                    if (rc == 1) {
+			if(!is_replica && cmd.type==CMD_SET ) repl_offset+=consumed; // only  master consumes here , replicas consume somewhere else
+                        execute_command(&cmd, fd);
+                        // shift leftover
+                        memmove(buffer, buffer + consumed, buf_len[i] - consumed);
+                        buf_len[i] -= consumed;
+                    } else if (rc == 0) {
+                        break;
+                    } else {
+                        // protocol error
+                        close(fd);
+                        client_fds[i] = -1;
+                        buf_len[i] = 0;
+                        break;
+                    }
+                }
+            }
+            nready--;
+	    //try_fulfill_waits();
+            /*
+	    if(!is_replica){
+	    uint64_t now=current_time_ms();
+	    int acked=0;
+	    for(int i=0; i<n_waits;){
+		    
+		    acked=0;
+		    acked=count_acked(waits[i].snap_offset,replica_count);
+		    fprintf(stderr,"Acking:%d %d %ld %ld\n",acked,waits[i].target,now,waits[i].deadline_ms);
+		    if(acked >=waits[i].target || now >=waits[i].deadline_ms){
+			    // send the reply
+			    dprintf(waits[i].client_fd,":%d\r\n",acked);
+			    waits[i]=waits[--n_waits]; 
+			    // now contains new waits, must recheck
+		    }
+		    else{
+			    // not ready yet , leave it and move on
+			    i++;
+		    }
+	    }
+	    }*/
+        }
+    }
+
+
+    close(server_fd);
+    return 0;
+}
+
+                        
+
